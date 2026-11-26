@@ -14,6 +14,10 @@
  *  for the specific language governing permissions and limitations under the License.
  *
  *
+ * csteele: v2.0.12  Consume per-thermostat supported mode and fan-mode lists from Parent v2.0.25;
+ *                    retain every command method required by Hubitat's Thermostat capability.
+ * csteele: v2.0.11  Add an opt-in temperature heartbeat so a successful refresh can publish an
+ *                    unchanged indoor temperature for integrations that monitor sensor freshness.
  * csteele: v2.0.10  Remove the obsolete Zero/Four Emergency Heat command preference. The Parent
  *                    now follows Honeywell's fixed SystemSwitch enum and applies the capability
  *                    check consistently to every thermostat-mode command path.
@@ -40,7 +44,7 @@
  *                    added fanOperatingState Attribute.
 **/
 
- public static String version()     {  return "v2.0.10"  }
+ public static String version()     {  return "v2.0.12"  }
 
 
 metadata {
@@ -95,6 +99,7 @@ metadata {
        input name: "enableHumidity", type: "enum", title: "Do you have the optional Humidity sensor and want to enable it?", options: ["Yes", "No"], required: false, defaultValue: "No"
        input name: "setPermHold", type: "enum", title: "Will Setpoints be temporary or permanent?", options: ["Temporary", "Permanent"], required: false, defaultValue: "Temporary"
        input name: "pollIntervals", type: "enum", title: "Set the Poll Interval.", options: [0:"off", 60:"1 minute", 120:"2 minutes", 180:"3 minutes", 300:"5 minutes",600:"10 minutes",900:"15 minutes",1800:"30 minutes",3600:"60 minutes"], required: true, defaultValue: "600"
+       input name: "temperatureHeartbeat", type: "bool", title: "Generate a temperature event after every successful refresh", description: "The event confirms that Honeywell freshly reported the reading; it does not mean the temperature changed.", defaultValue: false
        input name: "txtEnable", type: "bool", title: "Enable descriptionText logging", defaultValue: true
     }
 }
@@ -157,9 +162,13 @@ void installed() {
 void parse(String description) { log.warn "parse(String description) not implemented" }
 
 void parse(List description) {
-	description.each {
-		if (txtEnable && it.descriptionText) log.info it.descriptionText
-		sendEvent(it)
+	description.each { Map event ->
+		Map childEvent = new LinkedHashMap(event)
+		if (temperatureHeartbeat == true && childEvent.name == "temperature") {
+			childEvent.isStateChange = true
+		}
+		if (txtEnable && childEvent.descriptionText) log.info childEvent.descriptionText
+		sendEvent(childEvent)
     }
 }
 
