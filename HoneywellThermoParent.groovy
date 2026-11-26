@@ -16,6 +16,13 @@
  *
  *
  *
+ * csteele: v2.0.25  Advertise each thermostat's Honeywell-reported mode and fan-mode subsets and
+ *                    reject commands for modes that child explicitly reports as unavailable.
+ *                    Preserve the complete Thermostat capability command surface required by Hubitat.
+ * csteele: v2.0.24  Decode Honeywell's returned Heat/Cool hold-status pair so Permanent Hold is
+ *                    no longer reported as Following Schedule. Give Vacation Hold precedence,
+ *                    retain Temporary Hold compatibility, and preserve the prior displayed hold
+ *                    state with a warning when Honeywell returns contradictory or unknown values.
  * csteele: v2.0.23  Match Honeywell's SystemSwitch enum: decode 0 as Emergency Heat, decode both
  *                    4 (auto heat) and 5 (auto cool) as Auto, send Emergency Heat as 0, and send
  *                    Auto as 4. Preserve the prior displayed mode and warn when Honeywell returns
@@ -112,7 +119,7 @@ import groovy.transform.Field
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Semaphore
 
- public static String version()	{  return "v2.0.23"  }
+ public static String version()	{  return "v2.0.25"  }
  public static String tccSite() 	{  return "mytotalconnectcomfort.com"  }
  public static String type() 		{  return "Thermostat"  }
 
@@ -379,8 +386,7 @@ void componentInitialize(cd) {
 	cool_sp = location.temperatureScale == 'F' ? 75.0 : 23.8
 	heat_sp = location.temperatureScale == 'F' ? 68.0 : 20.0
 	log.info "${cd.displayName} Component Initialized."
-	getChildDevice(cd.deviceNetworkId).parse([[name:"supportedThermostatFanModes", value: ["\"auto\"", "\"circulate\"", "\"on\""], descriptionText:"${cd.displayName} Supported Fan Modes defined"]])
-	getChildDevice(cd.deviceNetworkId).parse([[name:"supportedThermostatModes", value: ["\"auto\"", "\"cool\"", "\"emergency heat\"", "\"heat\"", "\"off\""], descriptionText:"${cd.displayName} Supported Modes defined"]])
+	publishInitializedSupportedModes(cd)
 	getChildDevice(cd.deviceNetworkId).parse([[name:"coolingSetpoint", value: cool_sp, unit:"°${location.temperatureScale}", descriptionText:"${cd.displayName} Cooling Setpoint: 75"]])
 	getChildDevice(cd.deviceNetworkId).parse([[name:"heatingSetpoint", value : heat_sp, unit:"°${location.temperatureScale}", descriptionText:"${cd.displayName} Heating Setpoint: 68"]])
 	getChildDevice(cd.deviceNetworkId).parse([[name:"hysteresis", value: 0.5, unit:"°${location.temperatureScale}", descriptionText:"${cd.displayName} Hysteresis: 0.5"]])
@@ -419,15 +425,16 @@ void componentEmergencyHeat(cd) {
 
 void setThermostatMode(cd, mode) {
 	if (debugOutput) log.debug "setThermostatMode: $mode"
+	mode = mode?.toString()?.toLowerCase()
+	Boolean allowed = thermostatModeAllowed(cd, mode)
+	if (allowed == false) {
+		log.warn "${cd.displayName}: this thermostat reports that ${modeLabel(mode)} is not allowed."
+		return
+	}
 
 	if (mode == 'emergency heat') {
-		Boolean allowed = emergencyHeatAllowed(cd)
 		if (allowed == null) {
 			log.warn "${cd.displayName}: Emergency Heat capability is not known yet. Refresh this thermostat and try again."
-			return
-		}
-		if (allowed == false) {
-			log.warn "${cd.displayName}: this thermostat reports that Emergency Heat is not allowed."
 			return
 		}
 		if (debugOutput) log.debug "Set Emergency/Auxiliary Heat On"
@@ -532,6 +539,12 @@ void componentFanOn(cd) {
 
 def setThermostatFanMode(cd, mode) { 
 	if (debugOutput) log.debug "setThermostatFanMode: $mode"
+	mode = mode?.toString()
+	Boolean allowed = thermostatFanModeAllowed(cd, mode)
+	if (allowed == false) {
+		log.warn "${cd.displayName}: this thermostat reports that fan mode '${mode}' is not allowed."
+		return
+	}
 	def fanMode = fanMap.find{ mode == it.key }?.value
 	if (fanMode == null) {
 		log.warn "${cd.displayName}: unsupported fan mode '$mode'"
@@ -682,6 +695,42 @@ def getStatusHandler (resp, data) {
 }
 
 
+private Map decodeFollowScheduleStatus(def statusHeat, def statusCool, def holdTime,
+		def vacationHoldMode, def vacationHold, Boolean scheduleCapable) {
+	if (vacationHoldMode == true || vacationHold == true) {
+		return [value:"VacationHold", label:"Vacation Hold"]
+	}
+
+	Integer heatCode = null
+	Integer coolCode = null
+	try { if (statusHeat != null) heatCode = statusHeat as Integer } catch (ignored) { }
+	try { if (statusCool != null) coolCode = statusCool as Integer } catch (ignored) { }
+
+	Boolean timedHold = false
+	try { timedHold = holdTime != null && new BigDecimal(holdTime.toString()) != BigDecimal.ZERO } catch (ignored) { }
+
+	if (heatCode == 2 && coolCode == 2) {
+		return [value:"PermanentHold", label:"Permanent Hold"]
+	}
+	if (heatCode == 1 && coolCode == 1) {
+		return [value:"TemporaryHold", label:"Temporary Hold"]
+	}
+	// Retain the legacy evidence used by thermostats that provide a hold-until time
+	// without returning the expected matching status pair.
+	if (timedHold && heatCode == coolCode && (heatCode == null || heatCode == 0)) {
+		return [value:"TemporaryHold", label:"Temporary Hold"]
+	}
+	if (heatCode == 0 && coolCode == 0) {
+		return scheduleCapable == true ? [value:"FollowingSchedule", label:"Following Schedule"] : [:]
+	}
+
+	String reason = heatCode != coolCode ?
+		"contradictory hold status (StatusHeat=${statusHeat}, StatusCool=${statusCool})" :
+		"unsupported hold status (StatusHeat=${statusHeat}, StatusCool=${statusCool}, holdTime=${holdTime})"
+	return [warning:reason]
+}
+
+
 def getStatusDistrib(cd, Map decodedResult) {
 
 	Float curTemp = decodedResult.latestData.uiData.DispTemperature
@@ -704,7 +753,7 @@ def getStatusDistrib(cd, Map decodedResult) {
 	def vacationHold = decodedResult.latestData.uiData.VacationHold
 	String childNumber = childKey(cd)
 	Map thermostatStatus = childStatus(cd)
-	thermostatStatus.isEmergencyHeatAllowed = decodedResult.latestData.uiData.SwitchEmergencyHeatAllowed
+	updateChildCapabilities(cd, decodedResult.latestData.uiData as Map, decodedResult.latestData.fanData as Map, thermostatStatus)
 	thermostatStatus.heatLowerSetptLimit = decodedResult.latestData.uiData.HeatLowerSetptLimit
 	thermostatStatus.heatUpperSetptLimit = decodedResult.latestData.uiData.HeatUpperSetptLimit
 	thermostatStatus.coolLowerSetptLimit = decodedResult.latestData.uiData.CoolLowerSetptLimit
@@ -714,10 +763,18 @@ def getStatusDistrib(cd, Map decodedResult) {
 
 
 	String[] dniParts = cd.deviceNetworkId.split("[-_]") // which child 'owns this'?
-	
-	if (holdTime != 0) { getChildDevice(cd.deviceNetworkId).parse([[name:"followSchedule", value:"TemporaryHold", descriptionText:"${cd.displayName} was Set to Temporary Hold"]]) }
-	if (vacationHoldMode == true) { getChildDevice(cd.deviceNetworkId).parse([[name:"followSchedule", value:"VacationHold", descriptionText:"${cd.displayName} was Set to Vacation Hold"]]) }
-	if (vacationHoldMode == false && holdTime == 0 && isScheduleCapable == true ) { getChildDevice(cd.deviceNetworkId).parse([[name:"followSchedule", value:"FollowingSchedule", descriptionText:"${cd.displayName} was Set to Following Schedule"]]) }
+
+	if (debugOutput) log.debug "got device status: StatusHeat=${statusHeat}, StatusCool=${statusCool}, holdTime=${holdTime}, vacationMode=${vacationHoldMode}, vacationHold=${vacationHold}"
+	Map followStatus = decodeFollowScheduleStatus(statusHeat, statusCool, holdTime, vacationHoldMode, vacationHold, isScheduleCapable)
+	if (followStatus.warning) {
+		log.warn "${cd.displayName}: ${followStatus.warning}; retaining the previous followSchedule value."
+	} else if (followStatus.value) {
+		getChildDevice(cd.deviceNetworkId).parse([[
+			name:"followSchedule",
+			value:followStatus.value,
+			descriptionText:"${cd.displayName} was Set to ${followStatus.label}"
+		]])
+	}
 
 
 	Integer fanMode = decodedResult.latestData.fanData.fanMode
@@ -796,7 +853,6 @@ def getHumidifierStatus(cd, String cookies, refreshGeneration = null, statusRequ
 	Long generation = refreshGeneration == null ? beginRefreshGeneration(childNumber) : (refreshGeneration as Long)
 	if (!refreshGenerationIsCurrent(childNumber, generation)) return
 	def honeywellDeviceId = state.childParamMap."${dniParts[2]}".honeywelldevice
-	if (debugOutput)  log.debug "in get humid status enable humidity = ${state.childParamMap."${dniParts[2]}".enableHumidity}"
 	if (state.childParamMap."${dniParts[2]}".haveHumidifier == 'No') return
 	
 	def params = [
@@ -1439,7 +1495,12 @@ private void ensureChildMaps(String childNumber) {
 		state.deviceSetting[childNumber] = [SystemSwitch: null, StatusHeat: null, StatusCool: null, HeatSetpoint: null, CoolSetpoint: null, HeatNextPeriod: null, CoolNextPeriod: null, FanMode: null, TemporaryHoldUntilTime: null, VacationHold: null]
 	}
 	if (state.childStatus[childNumber] == null) {
-		state.childStatus[childNumber] = [isEmergencyHeatAllowed: null, heatLowerSetptLimit: null, heatUpperSetptLimit: null, coolLowerSetptLimit: null, coolUpperSetptLimit: null]
+		state.childStatus[childNumber] = [isAutoAllowed:null, isCoolAllowed:null, isOffAllowed:null,
+			isHeatAllowed:null, isEmergencyHeatAllowed:null, isFanAutoAllowed:null,
+			isFanOnAllowed:null, isFanCirculateAllowed:null, isFanFollowScheduleAllowed:null,
+			supportedThermostatModes:null, supportedThermostatFanModes:null,
+			heatLowerSetptLimit:null, heatUpperSetptLimit:null,
+			coolLowerSetptLimit:null, coolUpperSetptLimit:null]
 	}
 	if (state.refreshState[childNumber] == null) {
 		state.refreshState[childNumber] = [nextGeneration:0L, activeGeneration:null, retryToken:0L, requestToken:0L, phase:"idle"]
@@ -1522,9 +1583,91 @@ private Map childStatus(cd) {
 	return state.childStatus[key]
 }
 
-private Boolean emergencyHeatAllowed(cd) {
-	def allowed = childStatus(cd).isEmergencyHeatAllowed
+private Boolean thermostatModeAllowed(cd, String mode) {
+	String statusName = [auto:"isAutoAllowed", cool:"isCoolAllowed", off:"isOffAllowed",
+		heat:"isHeatAllowed", "emergency heat":"isEmergencyHeatAllowed"][mode]
+	if (statusName == null) return null
+	def allowed = childStatus(cd)[statusName]
 	return allowed == null ? null : allowed == true
+}
+
+private Boolean thermostatFanModeAllowed(cd, String mode) {
+	String statusName = [auto:"isFanAutoAllowed", on:"isFanOnAllowed",
+		circulate:"isFanCirculateAllowed", followSchedule:"isFanFollowScheduleAllowed"][mode]
+	if (statusName == null) return null
+	def allowed = childStatus(cd)[statusName]
+	return allowed == null ? null : allowed == true
+}
+
+private String modeLabel(String mode) {
+	return mode == "emergency heat" ? "Emergency Heat" : "thermostat mode '${mode}'"
+}
+
+private void updateChildCapabilities(cd, Map uiData, Map fanData, Map thermostatStatus) {
+	Map<String, String> thermostatFields = [
+		SwitchAutoAllowed:"isAutoAllowed", SwitchCoolAllowed:"isCoolAllowed",
+		SwitchOffAllowed:"isOffAllowed", SwitchHeatAllowed:"isHeatAllowed",
+		SwitchEmergencyHeatAllowed:"isEmergencyHeatAllowed"
+	]
+	thermostatFields.each { sourceName, statusName ->
+		if (uiData[sourceName] != null) thermostatStatus[statusName] = uiData[sourceName] == true
+	}
+	Map<String, String> fanFields = [
+		fanModeAutoAllowed:"isFanAutoAllowed", fanModeOnAllowed:"isFanOnAllowed",
+		fanModeCirculateAllowed:"isFanCirculateAllowed",
+		fanModeFollowScheduleAllowed:"isFanFollowScheduleAllowed"
+	]
+	fanFields.each { sourceName, statusName ->
+		if (fanData[sourceName] != null) thermostatStatus[statusName] = fanData[sourceName] == true
+	}
+
+	List<String> thermostatModes = supportedThermostatModes(thermostatStatus)
+	if (thermostatModes != null) {
+		thermostatStatus.supportedThermostatModes = thermostatModes
+		publishSupportedModes(cd, "supportedThermostatModes", thermostatModes, "Supported Modes")
+	}
+	List<String> fanModes = supportedThermostatFanModes(thermostatStatus)
+	if (fanModes != null) {
+		thermostatStatus.supportedThermostatFanModes = fanModes
+		publishSupportedModes(cd, "supportedThermostatFanModes", fanModes, "Supported Fan Modes")
+	}
+}
+
+private List<String> supportedThermostatModes(Map thermostatStatus) {
+	Map<String, String> orderedModes = [off:"isOffAllowed", heat:"isHeatAllowed", cool:"isCoolAllowed",
+		auto:"isAutoAllowed", "emergency heat":"isEmergencyHeatAllowed"]
+	if (orderedModes.values().any { thermostatStatus[it] == null }) return null
+	return orderedModes.findAll { mode, statusName -> thermostatStatus[statusName] == true }.keySet() as List<String>
+}
+
+private List<String> supportedThermostatFanModes(Map thermostatStatus) {
+	Map<String, String> orderedModes = [auto:"isFanAutoAllowed", circulate:"isFanCirculateAllowed", on:"isFanOnAllowed"]
+	if (orderedModes.values().any { thermostatStatus[it] == null }) return null
+	return orderedModes.findAll { mode, statusName -> thermostatStatus[statusName] == true }.keySet() as List<String>
+}
+
+private void publishInitializedSupportedModes(cd) {
+	Map thermostatStatus = childStatus(cd)
+	def child = getChildDevice(cd.deviceNetworkId)
+	if (thermostatStatus.supportedThermostatFanModes instanceof List) {
+		publishSupportedModes(cd, "supportedThermostatFanModes", thermostatStatus.supportedThermostatFanModes as List<String>, "Supported Fan Modes")
+	} else if (child.currentValue("supportedThermostatFanModes") == null) {
+		publishSupportedModes(cd, "supportedThermostatFanModes", ["auto", "circulate", "on"], "Supported Fan Modes")
+	}
+	if (thermostatStatus.supportedThermostatModes instanceof List) {
+		publishSupportedModes(cd, "supportedThermostatModes", thermostatStatus.supportedThermostatModes as List<String>, "Supported Modes")
+	} else if (child.currentValue("supportedThermostatModes") == null) {
+		publishSupportedModes(cd, "supportedThermostatModes", ["auto", "cool", "emergency heat", "heat", "off"], "Supported Modes")
+	}
+}
+
+private void publishSupportedModes(cd, String attributeName, List<String> modes, String description) {
+	List<String> jsonValues = modes.collect { String mode -> "\"${mode}\"" }
+	getChildDevice(cd.deviceNetworkId).parse([[
+		name:attributeName,
+		value:jsonValues,
+		descriptionText:"${cd.displayName} ${description} defined: ${modes}"
+	]])
 }
 
 private Float limitSetpoint(cd, val, String which) {
